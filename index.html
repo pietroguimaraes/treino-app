@@ -420,6 +420,8 @@ function salvarDados() {
 
 // ---------- conta (sincronização entre aparelhos) ----------
 // A conta fica no Supabase, com e-mail e senha. Os dados vão para ela e voltam para o celular e o computador.
+// Regra: nenhum aparelho troca a conta às cegas. Cada versão da conta tem uma marca (atualizado_em).
+// Se a conta mudou em outro aparelho, a versão deste aparelho vai para "Versões salvas na conta" antes de ser trocada.
 
 const CONTA = {
   url: 'https://uhywfpwkkktpmtqgkpbe.supabase.co',
@@ -428,13 +430,23 @@ const CONTA = {
 
 const MSG_OFFLINE = 'Sem conexão com a conta. Os dados continuam salvos aqui.';
 
+// O que este aparelho sabe da conta: a marca da última versão que ele viu e se há alterações ainda não enviadas.
+// Fica guardado no aparelho, para sobreviver a fechar a página ou a ficar sem internet.
+const CHAVE_SYNC = 'treino_app_sync';
+let sync = lerJSON(CHAVE_SYNC) || { token: null, pendente: false };
+
+function marcarSync(mudanca) {
+  Object.assign(sync, mudanca);
+  gravarJSON(CHAVE_SYNC, sync);
+}
+
 let sb = null;          // cliente do Supabase
 let usuarioId = null;   // id de quem está logado
 
 const nuvem = {
   ativa: false,
-  carregada: false,     // só envia para a conta depois de ler a conta, para não apagar nada lá
-  ultimoJson: '',
+  carregada: false,     // só envia e só escuta mudanças depois de ler a conta
+  ultimoJson: '',       // o treino da conta como este aparelho viu por último (sem fotos)
   fotosNaNuvem: new Set(),
   fotosCache: new Map(),
   timer: null,
@@ -490,7 +502,7 @@ function emLotes(lista, tamanho) {
   return lotes;
 }
 
-// Traz os dados da conta para este aparelho. Se alguma foto não puder ser lida, não aplica nada.
+// Traz o treino da conta para este aparelho. Se alguma foto não puder ser lida, não aplica nada.
 async function aplicarDoNuvem(corpo) {
   const dados = JSON.parse(JSON.stringify(corpo));
   const ids = [];
@@ -525,8 +537,18 @@ async function aplicarDoNuvem(corpo) {
   gravarJSON(CHAVE_DADOS, db);
 }
 
+// Guarda uma cópia no histórico ("Versões salvas na conta"). Se falhar, lança erro e nada é trocado.
+async function guardarVersao(corpo) {
+  const { error } = await sb.from('treino_historico').insert({ user_id: usuarioId, dados: corpo });
+  if (error) throw error;
+  nuvem.ultimoSnapshot = Date.now();
+}
+
 function agendarNuvem() {
-  if (!nuvem.ativa || !nuvem.carregada) return;
+  if (!nuvem.ativa) return;
+  // Marca no aparelho que há alteração ainda não enviada, para ela não se perder se a página fechar.
+  if (!sync.pendente) marcarSync({ pendente: true });
+  if (!nuvem.carregada) return;
   nuvem.pendente = true;
   indicarNuvem('Salvando…');
   clearTimeout(nuvem.timer);
@@ -545,7 +567,12 @@ async function enviarParaNuvem() {
   if (!nuvem.carregada || !sb) return;
   const { corpo, fotos } = separarFotos(db);
   const json = JSON.stringify(ordenarChaves(corpo));
-  if (json === nuvem.ultimoJson) { nuvem.pendente = false; indicarNuvem('Salvo na sua conta'); return; }
+  if (json === nuvem.ultimoJson) {
+    nuvem.pendente = false;
+    marcarSync({ pendente: false });
+    indicarNuvem('Salvo na sua conta');
+    return;
+  }
   // As fotos nunca são apagadas: versões antigas podem usá-las.
   for (const f of fotos) {
     if (!nuvem.fotosNaNuvem.has(f.id)) {
@@ -555,32 +582,92 @@ async function enviarParaNuvem() {
       nuvem.fotosCache.set(f.id, f.dataUrl);
     }
   }
-  const { error } = await sb.from('treino_dados').upsert({
-    user_id: usuarioId,
-    dados: corpo,
-    atualizado_em: new Date().toISOString(),
-  });
-  if (error) throw error;
-  // Versão: no máximo uma a cada 10 minutos (a tabela guarda as últimas 200).
-  if (Date.now() - nuvem.ultimoSnapshot > 10 * 60 * 1000) {
-    const { error: erroVersao } = await sb.from('treino_historico').insert({ user_id: usuarioId, dados: corpo });
-    if (erroVersao) throw erroVersao;
-    nuvem.ultimoSnapshot = Date.now();
+  // Antes de trocar a versão da conta, guarda a anterior no histórico se ela tiver mais de 10 minutos
+  // ou se a nova for menor (algo pode ter sido apagado). Assim o que sumiu continua disponível.
+  if (nuvem.ultimoJson && (json.length < nuvem.ultimoJson.length || Date.now() - nuvem.ultimoSnapshot > 10 * 60 * 1000)) {
+    await guardarVersao(JSON.parse(nuvem.ultimoJson));
+  }
+  let marca;
+  if (sync.token) {
+    // Só troca se a conta ainda estiver na versão que este aparelho conhece.
+    const { data, error } = await sb.from('treino_dados')
+      .update({ dados: corpo, atualizado_em: new Date().toISOString() })
+      .eq('user_id', usuarioId).eq('atualizado_em', sync.token)
+      .select('atualizado_em');
+    if (error) throw error;
+    if (!data || !data.length) return resolverConflito();
+    marca = data[0].atualizado_em;
+  } else {
+    const { data, error } = await sb.from('treino_dados')
+      .insert({ user_id: usuarioId, dados: corpo, atualizado_em: new Date().toISOString() })
+      .select('atualizado_em');
+    if (error) {
+      if (error.code === '23505') return resolverConflito();
+      throw error;
+    }
+    marca = data[0].atualizado_em;
   }
   nuvem.ultimoJson = json;
+  marcarSync({ token: marca });
+  // Se a pessoa mexeu no treino durante o envio, ele continua pendente e um novo envio entra na fila.
+  if (JSON.stringify(ordenarChaves(separarFotos(db).corpo)) === json) {
+    nuvem.pendente = false;
+    marcarSync({ pendente: false });
+    indicarNuvem('Salvo na sua conta');
+  } else {
+    agendarNuvem();
+  }
+}
+
+// Outro aparelho salvou a conta depois da última vez que este olhou.
+// Guarda a versão deste aparelho no histórico e carrega a da conta. Nada se perde.
+async function resolverConflito() {
+  await guardarVersao(separarFotos(db).corpo);
+  const { data, error } = await sb.from('treino_dados').select('dados, atualizado_em').eq('user_id', usuarioId).maybeSingle();
+  if (error) throw error;
+  if (!data) {
+    // A conta estava vazia: este aparelho envia os seus dados como novos.
+    marcarSync({ token: null });
+    agendarNuvem();
+    return;
+  }
+  await aplicarDoNuvem(data.dados);
+  marcarSync({ token: data.atualizado_em, pendente: false });
   nuvem.pendente = false;
+  render();
+  avisar('Outro aparelho salvou uma versão mais nova. Guardei a deste aparelho em "Versões salvas na conta" e carreguei a mais nova.');
   indicarNuvem('Salvo na sua conta');
 }
 
-// Quando o mesmo treino muda no outro aparelho, a tela deste aparelho se atualiza.
-function ouvirNuvem(linha) {
-  if (!linha || !linha.dados) return;
-  const corpo = linha.dados;
-  if (JSON.stringify(ordenarChaves(corpo)) === nuvem.ultimoJson) return;
+// Ao voltar para este aparelho, confere se a conta mudou em outro lugar e traz a versão nova.
+function atualizarDaConta() {
+  if (!nuvem.carregada || !sb || !usuarioId) return;
   nuvem.fila = nuvem.fila.then(async () => {
     if (nuvem.pendente) return;
     try {
-      await aplicarDoNuvem(corpo);
+      const { data: linha, error } = await sb.from('treino_dados').select('dados, atualizado_em').eq('user_id', usuarioId).maybeSingle();
+      if (error || !linha || linha.atualizado_em === sync.token) return;
+      if (JSON.stringify(ordenarChaves(linha.dados)) === nuvem.ultimoJson) { marcarSync({ token: linha.atualizado_em }); return; }
+      await aplicarDoNuvem(linha.dados);
+      marcarSync({ token: linha.atualizado_em });
+      render();
+      indicarNuvem('Salvo na sua conta');
+    } catch (e) {
+      indicarNuvem('Não consegui atualizar pela conta agora');
+    }
+  });
+}
+
+// Quando o mesmo treino muda em outro aparelho, a tela deste aparelho se atualiza.
+function ouvirNuvem(linha) {
+  if (!linha || !linha.dados || !nuvem.carregada) return;
+  nuvem.fila = nuvem.fila.then(async () => {
+    if (nuvem.pendente) return; // este aparelho tem alterações: o envio confere a conta
+    if (linha.atualizado_em === sync.token) return; // já é esta versão
+    if (JSON.stringify(ordenarChaves(linha.dados)) === nuvem.ultimoJson) { marcarSync({ token: linha.atualizado_em }); return; }
+    try {
+      await aplicarDoNuvem(linha.dados);
+      marcarSync({ token: linha.atualizado_em });
       render();
       indicarNuvem('Salvo na sua conta');
     } catch (e) {
@@ -590,7 +677,7 @@ function ouvirNuvem(linha) {
 }
 
 function assinarNuvem() {
-  if (!usuarioId || !sb || nuvem.canal) return;
+  if (!usuarioId || !sb || !nuvem.carregada || nuvem.canal) return;
   nuvem.canal = sb.channel('treino-' + usuarioId)
     .on('postgres_changes',
       { event: '*', schema: 'public', table: 'treino_dados', filter: 'user_id=eq.' + usuarioId },
@@ -622,17 +709,39 @@ async function iniciarConta() {
   usuarioId = data.session.user.id;
   nuvem.ativa = true;
   indicarNuvem('Conectando à sua conta…');
+  let avisoConflito = false;
   try {
-    const { data: linha, error } = await sb.from('treino_dados').select('dados').eq('user_id', usuarioId).maybeSingle();
+    const { data: linha, error } = await sb.from('treino_dados').select('dados, atualizado_em').eq('user_id', usuarioId).maybeSingle();
     if (error) throw error;
-    if (linha) await aplicarDoNuvem(linha.dados);
+    const temLocal = temAlgumDado();
+    let precisaEnviar = false;
+    if (linha && sync.pendente && sync.token === linha.atualizado_em) {
+      // Este aparelho tem alterações que não chegaram à conta, e a conta não mudou desde então: as suas valem.
+      nuvem.ultimoJson = JSON.stringify(ordenarChaves(linha.dados));
+      precisaEnviar = true;
+    } else if (linha && sync.pendente) {
+      // A conta mudou em outro aparelho e este tinha alterações não enviadas:
+      // guarda as suas no histórico e carrega a da conta.
+      await guardarVersao(separarFotos(db).corpo);
+      await aplicarDoNuvem(linha.dados);
+      marcarSync({ token: linha.atualizado_em, pendente: false });
+      avisoConflito = true;
+    } else if (linha) {
+      await aplicarDoNuvem(linha.dados);
+      marcarSync({ token: linha.atualizado_em, pendente: false });
+    } else {
+      // Ainda não há treino na conta: este aparelho cria a partir dos dados que tiver.
+      marcarSync({ token: null, pendente: temLocal });
+      precisaEnviar = temLocal;
+    }
     nuvem.carregada = true;
-    if (!linha && temAlgumDado()) agendarNuvem();
+    if (precisaEnviar) agendarNuvem();
     indicarNuvem('Salvo na sua conta');
   } catch (e) {
     indicarNuvem('Não consegui ler a conta. Recarregue a página.');
   }
   assinarNuvem();
+  if (avisoConflito) avisar('Esta conta tinha uma versão mais nova vinda de outro aparelho. Guardei as alterações deste aparelho em "Versões salvas na conta" e carreguei a da conta.');
   return 'ok';
 }
 
@@ -725,6 +834,7 @@ function telaVersoes() {
 // Quando o aparelho vai para segundo plano, manda logo o que ficou pendente.
 document.addEventListener('visibilitychange', () => {
   if (document.hidden && nuvem.pendente) enfileirarEnvio();
+  if (!document.hidden) atualizarDaConta();
 });
 
 // ---------- avisos e diálogos ----------
